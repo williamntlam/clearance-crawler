@@ -7,30 +7,71 @@ The **Clearance Crawler** is an automated data pipeline designed to monitor, ext
 
 ---
 
-## 2. System Architecture
+## 2. Core Architecture Components
 
-### A. The Scraper (Data Acquisition)
-The scraping engine is responsible for the automated retrieval of product data from external websites.
-* **Technology:** Node.js with **Puppeteer**.
-* **Deployment:** Runs as a **Kubernetes CronJob**. This allows the scraper to spin up, perform its tasks, and spin down, optimizing resource usage.
-* **Logic:** Simulates human-level interaction to bypass basic bot detection, navigates dynamic content (SPA), and parses metadata such as original price, clearance price, and size availability.
+### 2.1. Ingestion & Discovery (Producer)
+* **Hourly Cron Trigger:** A scheduled job kicks off the "Discovery" phase.
+* **Go Discovery Workers:** These instances navigate to the main clearance landing pages (e.g., Abercrombie Men’s Sale) and extract all individual product links.
+* **Message Queue (NATS / RabbitMQ):** * Acts as a buffer to handle **Backpressure**.
+    * Supports **Parallelism** by allowing multiple consumer workers to pull jobs.
+    * Ensures **Retries** if a specific product page fails to load.
 
-### B. The Backend (API Layer)
-A centralized API serves the collected data to the end-user interface.
-* **Technology:** **Express.js** running in Docker containers.
-* **Orchestration:** Managed by a Kubernetes Deployment. It is designed to scale horizontally to handle varying traffic loads.
-* **Functionality:** Provides RESTful endpoints for filtering by brand, discount percentage, and item category.
+### 2.2. Processing & Storage (Consumer)
+* **Go Processing Workers:** Pull URL jobs from the queue to perform deep scraping.
+* **URL Normalization:** Strips tracking parameters (UTM, nav-grid, etc.) to ensure a single "Source of Truth" link.
+* **Hashing for Uniqueness:** * The **Primary Key (ID)** is a hash of the normalized URL (e.g., `58724332-seq58`).
+    * This enables $O(1)$ lookups and prevents duplicate entries for the same color/style.
+* **NoSQL Database:** * Optimized for **Fast Writes** and horizontal sharding.
+    * **Read Replicas:** Dedicated nodes serve frontend traffic so that heavy write operations during a scrape do not slow down the user experience.
 
-### C. The Data Layer (Storage & Connectivity)
-The system maintains a persistent record of all scraped items and pricing history.
-* **Database:** **MySQL** (Relational Database).
-* **The Sidecar Pattern:** To manage secure connections and database tunneling, the application pods utilize a **Sidecar container**. 
-    * The sidecar handles the complexity of the database connection (e.g., proxying to a managed database or handling encrypted tunnels).
-    * This keeps the application code lightweight and focused solely on business logic.
+
 
 ---
 
-## 3. Infrastructure & Networking
+## 3. Storage Strategy
+
+| Component | Logic | Purpose |
+| :--- | :--- | :--- |
+| **Primary DB** | NoSQL (e.g., MongoDB/DynamoDB) | High-velocity "Bulk Upserts" of product metadata. |
+| **Primary Key** | Hashed URL String | Ensures uniqueness across shards and speeds up reads. |
+| **Metadata** | Immutable | Product names/materials are saved once; subsequent scrapes only update timestamps. |
+| **Cache** | Redis | Caches the most frequently viewed items/categories to minimize DB load. |
+
+---
+
+## 4. Availability & Removal (Lazy Deletion)
+
+To keep the frontend fast, the system utilizes a **two-phase cleanup strategy** instead of immediate deletions.
+
+### 4.1. Phase 1: The Freshness Window (Frontend-Facing)
+The frontend does not rely on a "deleted" flag. Instead, it filters items based on how recently they were seen by the scraper.
+* **Frontend Query:** `WHERE last_seen_at > (CurrentTime - 2 Hours)`
+* **Effect:** If an item is not found in the most recent hourly scrape, its timestamp becomes "stale," and it naturally disappears from the UI without any heavy database operations.
+
+### 4.2. Phase 2: Deferred Cleanup (Background)
+A "housekeeping" job runs during low-traffic periods (e.g., daily at 4:00 AM) to manage the long-term lifecycle of data:
+* **Soft Deletes:** Marks items as `inactive` if they haven't been seen in > 24 hours.
+* **Archiving:** Moves expired items to a `historical_prices` collection for trend analysis.
+* **Maintenance:** Performs database compaction and index optimization.
+
+
+
+---
+
+## 5. Summary of System Trade-offs
+* **Consistency:** Eventual consistency is accepted. Stale reads (up to 1 hour) are fine for clearance clothing.
+* **Performance:** Prioritizes write speed and horizontal scalability.
+* **Efficiency:** Bulk writes and "Mark and Sweep" logic reduce the total number of I/O operations.
+
+---
+
+## 6. Future Enhancements
+* **Price Tracking:** Leveraging the `historical_prices` archive to show users price-drop graphs.
+* **CDN Integration:** Using a CDN to cache the API responses for "Active" items, refreshing only after the hourly "Sweep" is complete.
+
+---
+
+## 7. Infrastructure & Networking
 The architecture is designed to be **provider-agnostic**, allowing for deployment on various Kubernetes environments.
 
 ### Orchestration Suggestions
@@ -45,7 +86,7 @@ The architecture is designed to be **provider-agnostic**, allowing for deploymen
 
 ---
 
-## 4. Technical Stack Summary
+## 8. Technical Stack Summary
 
 | Component | Technology |
 | :--- | :--- |
@@ -59,7 +100,7 @@ The architecture is designed to be **provider-agnostic**, allowing for deploymen
 
 ---
 
-## 5. Security & Best Practices
+## 9. Security & Best Practices
 * **Secret Management:** Sensitive database credentials and API keys are managed via Kubernetes Secrets or an external Secret Manager, injected into the containers at runtime.
 * **Resource Limits:** Both the API and the Scraper pods have defined CPU and Memory requests/limits to ensure cluster stability.
 * **Stealth Scraping:** Implementation of headers and proxy rotation to ensure reliable data collection without triggering rate-limiting.
